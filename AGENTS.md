@@ -28,3 +28,8 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+
+- Media processing (scene-cut detection, OCR via tesseract.js, rendering via canvas + MediaRecorder) runs entirely in the browser in `src/lib/hookforge/media.ts`; files never leave the user's machine, so no backend is needed for the core flow.
+- App state lives in a tiny external store (`src/lib/hookforge/store.ts`, `useSyncExternalStore`) so long-running async jobs always read fresh state; pure batch rules live in `batch.ts` and are unit-tested.

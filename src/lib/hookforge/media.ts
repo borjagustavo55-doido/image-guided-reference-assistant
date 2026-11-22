@@ -1,0 +1,405 @@
+// Browser-only media helpers: probing files, scene-cut detection, OCR and rendering.
+import { DEFAULT_CUT_SECONDS, MAX_OUTPUT_SECONDS, clampCut } from "./batch";
+import type { MediaItem, MediaKind } from "./types";
+
+export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+export function kindOf(file: File): MediaKind | null {
+  if (file.type.startsWith("image/")) return "image";
+  if (file.type.startsWith("video/")) return "video";
+  if (file.type.startsWith("audio/")) return "audio";
+  return null;
+}
+
+function waitEvent(el: HTMLMediaElement, ev: string, timeout = 15000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const t = window.setTimeout(() => {
+      cleanup();
+      reject(new Error(`Tempo esgotado aguardando ${ev}`));
+    }, timeout);
+    const ok = () => {
+      cleanup();
+      resolve();
+    };
+    const fail = () => {
+      cleanup();
+      reject(new Error("Não foi possível ler o arquivo de mídia"));
+    };
+    const cleanup = () => {
+      window.clearTimeout(t);
+      el.removeEventListener(ev, ok);
+      el.removeEventListener("error", fail);
+    };
+    el.addEventListener(ev, ok, { once: true });
+    el.addEventListener("error", fail, { once: true });
+  });
+}
+
+function makeVideo(url: string): HTMLVideoElement {
+  const v = document.createElement("video");
+  v.src = url;
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = "auto";
+  return v;
+}
+
+async function seek(v: HTMLVideoElement, t: number) {
+  if (Math.abs(v.currentTime - t) < 0.001 && v.readyState >= 2) return;
+  const p = waitEvent(v, "seeked");
+  v.currentTime = t;
+  await p;
+}
+
+function loadImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Imagem inválida"));
+    img.src = url;
+  });
+}
+
+function thumbFrom(source: CanvasImageSource, w: number, h: number): string {
+  const maxW = 240;
+  const scale = Math.min(1, maxW / w);
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w * scale));
+  c.height = Math.max(1, Math.round(h * scale));
+  c.getContext("2d")?.drawImage(source, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.72);
+}
+
+/** Reads duration, size and a thumbnail from an uploaded file. */
+export async function probeFile(file: File, kind: MediaKind): Promise<MediaItem> {
+  const url = URL.createObjectURL(file);
+  const base: MediaItem = {
+    id: uid(),
+    name: file.name,
+    kind,
+    url,
+    size: file.size,
+    duration: 0,
+    width: 0,
+    height: 0,
+    thumb: null,
+    selected: false,
+  };
+  if (kind === "image") {
+    const img = await loadImage(url);
+    return { ...base, width: img.naturalWidth, height: img.naturalHeight, thumb: thumbFrom(img, img.naturalWidth, img.naturalHeight) };
+  }
+  if (kind === "audio") {
+    const a = document.createElement("audio");
+    a.preload = "metadata";
+    a.src = url;
+    await waitEvent(a, "loadedmetadata");
+    return { ...base, duration: a.duration };
+  }
+  const v = makeVideo(url);
+  await waitEvent(v, "loadeddata");
+  const duration = Number.isFinite(v.duration) ? v.duration : 0;
+  await seek(v, Math.min(0.3, duration / 2));
+  const thumb = thumbFrom(v, v.videoWidth, v.videoHeight);
+  v.removeAttribute("src");
+  v.load();
+  return { ...base, duration, width: v.videoWidth, height: v.videoHeight, thumb };
+}
+
+/**
+ * Finds the first hard scene change (where the hook ends) by comparing tiny frames.
+ * Falls back to DEFAULT_CUT_SECONDS when the video has no clear cut.
+ */
+export async function detectCut(url: string, duration: number, onProgress?: (p: number) => void): Promise<number> {
+  const v = makeVideo(url);
+  await waitEvent(v, "loadeddata");
+  const W = 48;
+  const H = 27;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return clampCut(DEFAULT_CUT_SECONDS, duration);
+  const end = Math.min(duration - 0.3, 12);
+  const step = 0.2;
+  let prev: Uint8ClampedArray | null = null;
+  let best = { t: -1, score: 0 };
+  const scores: number[] = [];
+  for (let t = 0.1; t <= end; t += step) {
+    await seek(v, t);
+    ctx.drawImage(v, 0, 0, W, H);
+    const data = ctx.getImageData(0, 0, W, H).data;
+    if (prev) {
+      let diff = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        diff += Math.abs((data[i] ?? 0) - (prev[i] ?? 0)) + Math.abs((data[i + 1] ?? 0) - (prev[i + 1] ?? 0)) + Math.abs((data[i + 2] ?? 0) - (prev[i + 2] ?? 0));
+      }
+      const score = diff / (W * H * 3 * 255);
+      scores.push(score);
+      if (t > 0.6 && score > best.score) best = { t, score };
+    }
+    prev = data;
+    onProgress?.(Math.min(1, t / end));
+  }
+  v.removeAttribute("src");
+  v.load();
+  const avg = scores.reduce((a, b) => a + b, 0) / Math.max(1, scores.length);
+  if (best.t > 0 && best.score > 0.12 && best.score > avg * 2.5) {
+    return clampCut(Math.round((best.t - step / 2) * 10) / 10, duration);
+  }
+  return clampCut(DEFAULT_CUT_SECONDS, duration);
+}
+
+type OcrWorker = { recognize: (img: HTMLCanvasElement) => Promise<{ data: { text: string } }> };
+let workerPromise: Promise<OcrWorker> | null = null;
+
+function getOcrWorker(): Promise<OcrWorker> {
+  if (!workerPromise) {
+    workerPromise = import("tesseract.js").then(async (mod) => {
+      const w = await mod.createWorker("por");
+      return w as unknown as OcrWorker;
+    });
+    workerPromise.catch(() => {
+      workerPromise = null;
+    });
+  }
+  return workerPromise;
+}
+
+export function cleanOcrText(raw: string): string {
+  return raw
+    .split("\n")
+    .map((l) => l.replace(/[|_~^`¨<>«»{}\[\]]/g, "").replace(/\s+/g, " ").trim())
+    .filter((l) => l.length >= 2 && /[A-Za-zÀ-ÿ]{2,}/.test(l))
+    .join("\n")
+    .trim();
+}
+
+/** Reads the hook caption (on-screen text) from a frame inside the hook. */
+export async function readCaption(url: string, at: number): Promise<string> {
+  const v = makeVideo(url);
+  await waitEvent(v, "loadeddata");
+  await seek(v, Math.max(0.1, at));
+  const scale = Math.min(1, 900 / Math.max(1, v.videoWidth));
+  const c = document.createElement("canvas");
+  c.width = Math.round(v.videoWidth * scale);
+  c.height = Math.round(v.videoHeight * scale);
+  const ctx = c.getContext("2d");
+  ctx?.drawImage(v, 0, 0, c.width, c.height);
+  v.removeAttribute("src");
+  v.load();
+  const worker = await getOcrWorker();
+  const { data } = await worker.recognize(c);
+  return cleanOcrText(data.text);
+}
+
+function pickMime(): string {
+  const options = [
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4",
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+  ];
+  return options.find((m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)) ?? "video/webm";
+}
+
+function drawCover(ctx: CanvasRenderingContext2D, src: CanvasImageSource, sw: number, sh: number, W: number, H: number, zoom = 1) {
+  if (!sw || !sh) return;
+  const scale = Math.max(W / sw, H / sh) * zoom;
+  const dw = sw * scale;
+  const dh = sh * scale;
+  ctx.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
+}
+
+function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxW: number): string[] {
+  const lines: string[] = [];
+  for (const para of text.split("\n")) {
+    let line = "";
+    for (const word of para.split(" ")) {
+      const test = line ? `${line} ${word}` : word;
+      if (ctx.measureText(test).width > maxW && line) {
+        lines.push(line);
+        line = word;
+      } else line = test;
+    }
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+export function drawCaption(ctx: CanvasRenderingContext2D, caption: string, W: number, H: number) {
+  const text = caption.trim();
+  if (!text) return;
+  const fs = Math.round(W * 0.056);
+  ctx.font = `700 ${fs}px Geist, system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const lines = wrapLines(ctx, text, W * 0.78);
+  const lh = fs * 1.28;
+  const padX = fs * 0.6;
+  const padY = fs * 0.45;
+  const boxW = Math.min(W * 0.9, Math.max(...lines.map((l) => ctx.measureText(l).width)) + padX * 2);
+  const boxH = lines.length * lh + padY * 2;
+  const x = (W - boxW) / 2;
+  const y = H * 0.16;
+  ctx.fillStyle = "rgba(255,255,255,0.96)";
+  ctx.beginPath();
+  ctx.roundRect(x, y, boxW, boxH, fs * 0.35);
+  ctx.fill();
+  ctx.fillStyle = "#0f1117";
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, y + padY + lh * i + lh / 2));
+}
+
+export interface RenderInput {
+  hook: MediaItem;
+  mined: MediaItem;
+  audio: MediaItem | null;
+  caption: string;
+  cut: number;
+  signal: AbortSignal;
+  onProgress: (p: number) => void;
+}
+
+/**
+ * Builds the final video in real time: the model's photo/video replaces the original hook
+ * (0 → cut) with the caption on top, then the original video continues untouched from the cut.
+ */
+export async function renderComposite({ hook, mined, audio, caption, cut, signal, onProgress }: RenderInput): Promise<{ blob: Blob; mime: string; duration: number }> {
+  const srcW = mined.width || 720;
+  const srcH = mined.height || 1280;
+  const scale = Math.min(1, 720 / srcW);
+  const W = Math.round((srcW * scale) / 2) * 2;
+  const H = Math.round((srcH * scale) / 2) * 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas indisponível");
+
+  const memeVideo = document.createElement("video");
+  memeVideo.src = mined.url;
+  memeVideo.playsInline = true;
+  memeVideo.preload = "auto";
+  await waitEvent(memeVideo, "loadeddata");
+  await seek(memeVideo, cut);
+
+  let hookVideo: HTMLVideoElement | null = null;
+  let hookImage: HTMLImageElement | null = null;
+  if (hook.kind === "video") {
+    hookVideo = document.createElement("video");
+    hookVideo.src = hook.url;
+    hookVideo.playsInline = true;
+    hookVideo.loop = true;
+    hookVideo.preload = "auto";
+    await waitEvent(hookVideo, "loadeddata");
+    await seek(hookVideo, 0);
+  } else {
+    hookImage = await loadImage(hook.url);
+  }
+
+  let audioEl: HTMLAudioElement | null = null;
+  if (audio) {
+    audioEl = document.createElement("audio");
+    audioEl.src = audio.url;
+    audioEl.preload = "auto";
+    await waitEvent(audioEl, "canplay");
+  }
+
+  const ac = new AudioContext();
+  await ac.resume();
+  const dest = ac.createMediaStreamDestination();
+  const memeGain = ac.createGain();
+  const hookGain = ac.createGain();
+  memeGain.connect(dest);
+  hookGain.connect(dest);
+  ac.createMediaElementSource(memeVideo).connect(memeGain);
+  if (hookVideo) ac.createMediaElementSource(hookVideo).connect(hookGain);
+  if (audioEl) {
+    ac.createMediaElementSource(audioEl).connect(dest);
+    memeGain.gain.value = 0;
+    hookGain.gain.value = 0;
+  }
+
+  const memeEnd = Math.min(memeVideo.duration, cut + (MAX_OUTPUT_SECONDS - cut));
+  const total = cut + Math.max(0, memeEnd - cut);
+
+  const mime = pickMime();
+  const stream = new MediaStream([...canvas.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 5_000_000 });
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+
+  const cleanup = () => {
+    [memeVideo, hookVideo, audioEl].forEach((el) => {
+      if (!el) return;
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    });
+    stream.getTracks().forEach((t) => t.stop());
+    void ac.close();
+  };
+
+  return new Promise((resolve, reject) => {
+    let phase: "hook" | "meme" = "hook";
+    let start = 0;
+    let raf = 0;
+    let finished = false;
+
+    const finish = (err?: Error) => {
+      if (finished) return;
+      finished = true;
+      cancelAnimationFrame(raf);
+      signal.removeEventListener("abort", onAbort);
+      recorder.onstop = () => {
+        cleanup();
+        if (err) reject(err);
+        else {
+          const type = mime.split(";")[0] ?? mime;
+          resolve({ blob: new Blob(chunks, { type }), mime: type, duration: total });
+        }
+      };
+      if (recorder.state !== "inactive") recorder.stop();
+      else recorder.onstop?.(new Event("stop"));
+    };
+    const onAbort = () => finish(new DOMException("Cancelado", "AbortError"));
+    signal.addEventListener("abort", onAbort);
+
+    const frame = () => {
+      if (finished) return;
+      const elapsed = (performance.now() - start) / 1000;
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+      if (phase === "hook") {
+        if (hookVideo) drawCover(ctx, hookVideo, hookVideo.videoWidth, hookVideo.videoHeight, W, H);
+        else if (hookImage) drawCover(ctx, hookImage, hookImage.naturalWidth, hookImage.naturalHeight, W, H, 1 + 0.06 * Math.min(1, elapsed / Math.max(cut, 0.1)));
+        drawCaption(ctx, caption, W, H);
+        if (elapsed >= cut) {
+          phase = "meme";
+          hookVideo?.pause();
+          void memeVideo.play().catch((e: unknown) => finish(e instanceof Error ? e : new Error(String(e))));
+        }
+      } else {
+        drawCover(ctx, memeVideo, memeVideo.videoWidth, memeVideo.videoHeight, W, H);
+        if (memeVideo.ended || memeVideo.currentTime >= memeEnd - 0.03) {
+          onProgress(1);
+          finish();
+          return;
+        }
+      }
+      onProgress(Math.min(0.99, elapsed / Math.max(0.1, total)));
+      raf = requestAnimationFrame(frame);
+    };
+
+    memeVideo.onerror = () => finish(new Error("Falha ao reproduzir o vídeo minerado"));
+    recorder.start(250);
+    start = performance.now();
+    void hookVideo?.play();
+    if (audioEl) {
+      audioEl.currentTime = 0;
+      void audioEl.play();
+    }
+    raf = requestAnimationFrame(frame);
+  });
+}
