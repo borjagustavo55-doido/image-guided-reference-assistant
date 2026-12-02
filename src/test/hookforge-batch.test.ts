@@ -55,3 +55,17 @@ describe("status do lote", () => {
     expect(s).toMatchObject({ naRevisao: 1, paraConferir: 1, confirmados: 2, ganchos: 2, videos: 4, legendasProntas: 2, legendasTotal: 4, disponiveis: 1, emRevisao: 2 });
   });
 });
+
+import { selectedOnly as pickSel, pairJobs as pj } from "@/lib/hookforge/batch";
+describe("seleção rigorosa", () => {
+  it("2 ganchos + 3 vídeos selecionados geram só 3 vídeos com esses itens", () => {
+    const hooks = ["h1", "h2", "h3", "h4"].map((id, i) => ({ id, selected: i < 2 }));
+    const mined = ["m1", "m2", "m3", "m4", "m5"].map((id, i) => ({ id, selected: i < 3 }));
+    const jobs = pj(pickSel(mined), pickSel(hooks));
+    expect(jobs.map((j) => j.mined.id)).toEqual(["m1", "m2", "m3"]);
+    expect(new Set(jobs.map((j) => j.hook.id))).toEqual(new Set(["h1", "h2"]));
+  });
+  it("nada selecionado gera nada", () => {
+    expect(pickSel([{ id: "a", selected: false }])).toEqual([]);
+  });
+});

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { MAX_ITEMS, acceptedCount, clampCut, drawAudios, isReadyForBatch, pairJobs } from "./batch";
+import { MAX_ITEMS, acceptedCount, clampCut, drawAudios, isReadyForBatch, pairJobs, selectedOnly } from "./batch";
 import { detectCut, kindOf, probeFile, readCaption, renderComposite, uid } from "./media";
 import type { AppState, GeneratedVideo, MediaItem, MinedVideo } from "./types";
 
@@ -271,10 +271,13 @@ async function renderJob(genId: string): Promise<boolean> {
 
 export async function startBatch() {
   if (state.batch.running) return;
-  if (!state.hooks.length) return void toast.error("Importe ao menos uma foto ou vídeo de gancho.");
-  const ready = state.mined.filter(isReadyForBatch);
-  if (!ready.length) return void toast.error("Nenhum vídeo minerado pronto. Aguarde a mineração ou importe vídeos.");
-  const jobs: GeneratedVideo[] = pairJobs(ready, state.hooks).map(({ mined, hook }, i) => ({
+  const hooks = selectedOnly(state.hooks);
+  if (!hooks.length) return void toast.error("Selecione ao menos uma foto ou vídeo de gancho.");
+  const picked = selectedOnly(state.mined);
+  if (!picked.length) return void toast.error("Selecione ao menos um vídeo minerado.");
+  const ready = picked.filter(isReadyForBatch);
+  if (ready.length < picked.length) return void toast.error("Aguarde a mineração dos vídeos selecionados terminar.");
+  const jobs: GeneratedVideo[] = pairJobs(ready, hooks).map(({ mined, hook }, i) => ({
     id: uid(),
     name: `hookforge_${String(state.generated.length + i + 1).padStart(2, "0")}_${mined.name.replace(/\.[^.]+$/, "")}`,
     minedId: mined.id,

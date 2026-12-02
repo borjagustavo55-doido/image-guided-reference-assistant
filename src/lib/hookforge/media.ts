@@ -171,6 +171,7 @@ export function cleanOcrText(raw: string): string {
     .split("\n")
     .map((l) => l.replace(/[|_~^`¨<>«»{}\[\]]/g, "").replace(/\s+/g, " ").trim())
     .filter((l) => l.length >= 2 && /[A-Za-zÀ-ÿ]{2,}/.test(l))
+    .filter((l, i, arr) => arr.findIndex((x) => x.toLowerCase() === l.toLowerCase()) === i)
     .join("\n")
     .trim();
 }
@@ -180,12 +181,24 @@ export async function readCaption(url: string, at: number): Promise<string> {
   const v = makeVideo(url);
   await waitEvent(v, "loadeddata");
   await seek(v, Math.max(0.1, at));
-  const scale = Math.min(1, 900 / Math.max(1, v.videoWidth));
+  const scale = Math.min(2, 1400 / Math.max(1, v.videoWidth));
   const c = document.createElement("canvas");
   c.width = Math.round(v.videoWidth * scale);
   c.height = Math.round(v.videoHeight * scale);
-  const ctx = c.getContext("2d");
-  ctx?.drawImage(v, 0, 0, c.width, c.height);
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (ctx) {
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(v, 0, 0, c.width, c.height);
+    // Grayscale + contrast so caption text stands out for OCR.
+    const img = ctx.getImageData(0, 0, c.width, c.height);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const g = 0.299 * (d[i] ?? 0) + 0.587 * (d[i + 1] ?? 0) + 0.114 * (d[i + 2] ?? 0);
+      const v2 = Math.max(0, Math.min(255, (g - 128) * 1.6 + 128));
+      d[i] = d[i + 1] = d[i + 2] = v2;
+    }
+    ctx.putImageData(img, 0, 0);
+  }
   v.removeAttribute("src");
   v.load();
   const worker = await getOcrWorker();
@@ -306,19 +319,23 @@ export async function renderComposite({ hook, mined, audio, caption, cut, signal
     await waitEvent(audioEl, "canplay");
   }
 
+  // The mined video's original soundtrack plays from 0s to the end, under the hook too.
+  memeVideo.muted = true;
+  if (hookVideo) hookVideo.muted = true;
+  const origAudio = document.createElement("audio");
+  origAudio.src = mined.url;
+  origAudio.preload = "auto";
+  await waitEvent(origAudio, "canplay");
+
   const ac = new AudioContext();
   await ac.resume();
   const dest = ac.createMediaStreamDestination();
-  const memeGain = ac.createGain();
-  const hookGain = ac.createGain();
-  memeGain.connect(dest);
-  hookGain.connect(dest);
-  ac.createMediaElementSource(memeVideo).connect(memeGain);
-  if (hookVideo) ac.createMediaElementSource(hookVideo).connect(hookGain);
+  const origGain = ac.createGain();
+  origGain.connect(dest);
+  ac.createMediaElementSource(origAudio).connect(origGain);
   if (audioEl) {
     ac.createMediaElementSource(audioEl).connect(dest);
-    memeGain.gain.value = 0;
-    hookGain.gain.value = 0;
+    origGain.gain.value = 0;
   }
 
   const memeEnd = Math.min(memeVideo.duration, cut + (MAX_OUTPUT_SECONDS - cut));
@@ -331,7 +348,7 @@ export async function renderComposite({ hook, mined, audio, caption, cut, signal
   recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
 
   const cleanup = () => {
-    [memeVideo, hookVideo, audioEl].forEach((el) => {
+    [memeVideo, hookVideo, audioEl, origAudio].forEach((el) => {
       if (!el) return;
       el.pause();
       el.removeAttribute("src");
@@ -378,6 +395,7 @@ export async function renderComposite({ hook, mined, audio, caption, cut, signal
         if (elapsed >= cut) {
           phase = "meme";
           hookVideo?.pause();
+          if (Math.abs(origAudio.currentTime - cut) > 0.15) origAudio.currentTime = cut;
           void memeVideo.play().catch((e: unknown) => finish(e instanceof Error ? e : new Error(String(e))));
         }
       } else {
@@ -396,6 +414,8 @@ export async function renderComposite({ hook, mined, audio, caption, cut, signal
     recorder.start(250);
     start = performance.now();
     void hookVideo?.play();
+    origAudio.currentTime = 0;
+    void origAudio.play();
     if (audioEl) {
       audioEl.currentTime = 0;
       void audioEl.play();

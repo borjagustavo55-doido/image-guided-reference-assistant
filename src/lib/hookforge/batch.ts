@@ -87,3 +87,8 @@ export function formatTime(seconds: number): string {
   const s = seconds - m * 60;
   return `${m}:${s.toFixed(1).padStart(4, "0")}`;
 }
+
+/** Only the items the user marked; unmarked items never enter a batch. */
+export function selectedOnly<T extends { selected: boolean }>(items: T[]): T[] {
+  return items.filter((i) => i.selected);
+}
