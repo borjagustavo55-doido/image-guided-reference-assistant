@@ -21,6 +21,8 @@ export interface MinedVideo extends MediaItem {
   /** Second where the hook ends and the meme begins. */
   cut: number | null;
   caption: string;
+  /** Where and how the original caption appeared, read from the mined video. */
+  captionStyle?: CaptionStyle | null;
   audioId: string | null;
   error?: string | undefined;
 }
@@ -64,4 +66,14 @@ export interface AppState {
   activeGeneratedId: string | null;
   playhead: number;
   cutEditing: boolean;
+}
+
+/** Caption look measured from the original video, in units relative to the frame. */
+export interface CaptionStyle {
+  /** Vertical centre of the caption block (0 = top, 1 = bottom). */
+  y: number;
+  /** Text line height relative to frame height. */
+  lineH: number;
+  /** Text colour as CSS rgb(). */
+  color: string;
 }

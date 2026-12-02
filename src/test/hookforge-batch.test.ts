@@ -69,3 +69,14 @@ describe("seleção rigorosa", () => {
     expect(pickSel([{ id: "a", selected: false }])).toEqual([]);
   });
 });
+
+import { hookSourceTime } from "@/lib/hookforge/batch";
+describe("duração do gancho", () => {
+  it("gancho mais curto repete em loop sem mudar a velocidade", () => {
+    expect(hookSourceTime(2.5, 2)).toBeCloseTo(0.5);
+    expect(hookSourceTime(5, 2)).toBeCloseTo(1);
+  });
+  it("gancho mais longo só é cortado no tempo do original", () => {
+    expect(hookSourceTime(3, 10)).toBe(3);
+  });
+});

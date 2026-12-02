@@ -1,6 +1,6 @@
 // Browser-only media helpers: probing files, scene-cut detection, OCR and rendering.
-import { DEFAULT_CUT_SECONDS, MAX_OUTPUT_SECONDS, clampCut } from "./batch";
-import type { MediaItem, MediaKind } from "./types";
+import { DEFAULT_CUT_SECONDS, MAX_OUTPUT_SECONDS, clampCut, hookSourceTime } from "./batch";
+import type { CaptionStyle, MediaItem, MediaKind } from "./types";
 
 export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
@@ -150,7 +150,10 @@ export async function detectCut(url: string, duration: number, onProgress?: (p: 
   return clampCut(DEFAULT_CUT_SECONDS, duration);
 }
 
-type OcrWorker = { recognize: (img: HTMLCanvasElement) => Promise<{ data: { text: string } }> };
+type OcrBox = { x0: number; y0: number; x1: number; y1: number };
+type OcrLine = { text: string; confidence: number; bbox: OcrBox };
+type OcrResult = { data: { text: string; blocks?: { paragraphs?: { lines?: OcrLine[] }[] }[] | null } };
+type OcrWorker = { recognize: (img: HTMLCanvasElement, opts?: object, output?: object) => Promise<OcrResult> };
 let workerPromise: Promise<OcrWorker> | null = null;
 
 function getOcrWorker(): Promise<OcrWorker> {
@@ -176,8 +179,8 @@ export function cleanOcrText(raw: string): string {
     .trim();
 }
 
-/** Reads the hook caption (on-screen text) from a frame inside the hook. */
-export async function readCaption(url: string, at: number): Promise<string> {
+/** Reads the hook caption (on-screen text) and measures where and how it was drawn. */
+export async function readCaption(url: string, at: number): Promise<{ text: string; style: CaptionStyle | null }> {
   const v = makeVideo(url);
   await waitEvent(v, "loadeddata");
   await seek(v, Math.max(0.1, at));
@@ -186,11 +189,12 @@ export async function readCaption(url: string, at: number): Promise<string> {
   c.width = Math.round(v.videoWidth * scale);
   c.height = Math.round(v.videoHeight * scale);
   const ctx = c.getContext("2d", { willReadFrequently: true });
+  let original: Uint8ClampedArray | null = null;
   if (ctx) {
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(v, 0, 0, c.width, c.height);
-    // Grayscale + contrast so caption text stands out for OCR.
     const img = ctx.getImageData(0, 0, c.width, c.height);
+    original = new Uint8ClampedArray(img.data);
     const d = img.data;
     for (let i = 0; i < d.length; i += 4) {
       const g = 0.299 * (d[i] ?? 0) + 0.587 * (d[i + 1] ?? 0) + 0.114 * (d[i + 2] ?? 0);
@@ -202,8 +206,41 @@ export async function readCaption(url: string, at: number): Promise<string> {
   v.removeAttribute("src");
   v.load();
   const worker = await getOcrWorker();
-  const { data } = await worker.recognize(c);
-  return cleanOcrText(data.text);
+  const { data } = await worker.recognize(c, {}, { text: true, blocks: true });
+  const lines = (data.blocks ?? []).flatMap((b) => (b.paragraphs ?? []).flatMap((p) => p.lines ?? []));
+  // Keep only confident lines so background noise doesn't become fake caption text.
+  const good = lines.filter((l) => l.confidence >= 60 && cleanOcrText(l.text));
+  if (!lines.length) return { text: cleanOcrText(data.text), style: null };
+  const text = cleanOcrText(good.map((l) => l.text).join("\n"));
+  if (!good.length || !text) return { text, style: null };
+  const y0 = Math.min(...good.map((l) => l.bbox.y0));
+  const y1 = Math.max(...good.map((l) => l.bbox.y1));
+  const lineH = good.reduce((a, l) => a + (l.bbox.y1 - l.bbox.y0), 0) / good.length / c.height;
+  return { text, style: { y: (y0 + y1) / 2 / c.height, lineH, color: original ? sampleTextColor(original, c.width, good.map((l) => l.bbox)) : "rgb(255,255,255)" } };
+}
+
+/** Picks the caption's text colour: the bright pixels inside the text boxes, unless the text sat on a light box. */
+function sampleTextColor(px: Uint8ClampedArray, w: number, boxes: OcrBox[]): string {
+  let n = 0;
+  let bright = 0;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  for (const bx of boxes) {
+    for (let y = bx.y0; y < bx.y1; y += 2) {
+      for (let x = bx.x0; x < bx.x1; x += 2) {
+        const i = (y * w + x) * 4;
+        const R = px[i] ?? 0, G = px[i + 1] ?? 0, B = px[i + 2] ?? 0;
+        n++;
+        if (Math.max(R, G, B) > 170) {
+          bright++;
+          r += R; g += G; b += B;
+        }
+      }
+    }
+  }
+  if (!bright || bright / Math.max(1, n) > 0.5) return "rgb(255,255,255)";
+  return `rgb(${Math.round(r / bright)},${Math.round(g / bright)},${Math.round(b / bright)})`;
 }
 
 function pickMime(): string {
@@ -241,27 +278,35 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxW: number): s
   return lines;
 }
 
-export function drawCaption(ctx: CanvasRenderingContext2D, caption: string, W: number, H: number) {
+/** Draws the caption as clean outlined text (no box), where the original caption was. */
+export function drawCaption(ctx: CanvasRenderingContext2D, caption: string, W: number, H: number, style?: CaptionStyle | null) {
   const text = caption.trim();
   if (!text) return;
-  const fs = Math.round(W * 0.056);
-  ctx.font = `700 ${fs}px Geist, system-ui, sans-serif`;
+  const fs = Math.round(Math.max(W * 0.04, Math.min(W * 0.085, style ? style.lineH * H * 1.15 : W * 0.058)));
+  ctx.save();
+  ctx.font = `800 ${fs}px "Helvetica Neue", Arial, system-ui, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  const lines = wrapLines(ctx, text, W * 0.78);
-  const lh = fs * 1.28;
-  const padX = fs * 0.6;
-  const padY = fs * 0.45;
-  const boxW = Math.min(W * 0.9, Math.max(...lines.map((l) => ctx.measureText(l).width)) + padX * 2);
-  const boxH = lines.length * lh + padY * 2;
-  const x = (W - boxW) / 2;
-  const y = H * 0.16;
-  ctx.fillStyle = "rgba(255,255,255,0.96)";
-  ctx.beginPath();
-  ctx.roundRect(x, y, boxW, boxH, fs * 0.35);
-  ctx.fill();
-  ctx.fillStyle = "#0f1117";
-  lines.forEach((l, i) => ctx.fillText(l, W / 2, y + padY + lh * i + lh / 2));
+  const lines = wrapLines(ctx, text, W * 0.86);
+  const lh = fs * 1.25;
+  const blockH = lines.length * lh;
+  const cy = (style?.y ?? 0.22) * H;
+  const top = Math.max(H * 0.04, Math.min(H * 0.96 - blockH, cy - blockH / 2));
+  ctx.lineJoin = "round";
+  ctx.miterLimit = 2;
+  ctx.lineWidth = Math.max(2, fs * 0.16);
+  ctx.strokeStyle = "rgba(0,0,0,0.9)";
+  ctx.shadowColor = "rgba(0,0,0,0.55)";
+  ctx.shadowBlur = fs * 0.25;
+  ctx.shadowOffsetY = fs * 0.05;
+  ctx.fillStyle = style?.color ?? "#ffffff";
+  lines.forEach((l, i) => {
+    const y = top + lh * i + lh / 2;
+    ctx.strokeText(l, W / 2, y);
+  });
+  ctx.shadowColor = "transparent";
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, top + lh * i + lh / 2));
+  ctx.restore();
 }
 
 export interface RenderInput {
@@ -269,6 +314,7 @@ export interface RenderInput {
   mined: MediaItem;
   audio: MediaItem | null;
   caption: string;
+  captionStyle?: CaptionStyle | null;
   cut: number;
   signal: AbortSignal;
   onProgress: (p: number) => void;
@@ -278,7 +324,7 @@ export interface RenderInput {
  * Builds the final video in real time: the model's photo/video replaces the original hook
  * (0 → cut) with the caption on top, then the original video continues untouched from the cut.
  */
-export async function renderComposite({ hook, mined, audio, caption, cut, signal, onProgress }: RenderInput): Promise<{ blob: Blob; mime: string; duration: number }> {
+export async function renderComposite({ hook, mined, audio, caption, captionStyle, cut, signal, onProgress }: RenderInput): Promise<{ blob: Blob; mime: string; duration: number }> {
   const srcW = mined.width || 720;
   const srcH = mined.height || 1280;
   const scale = Math.min(1, 720 / srcW);
@@ -304,6 +350,7 @@ export async function renderComposite({ hook, mined, audio, caption, cut, signal
     hookVideo.src = hook.url;
     hookVideo.playsInline = true;
     hookVideo.loop = true;
+    hookVideo.playbackRate = 1;
     hookVideo.preload = "auto";
     await waitEvent(hookVideo, "loadeddata");
     await seek(hookVideo, 0);
@@ -389,9 +436,15 @@ export async function renderComposite({ hook, mined, audio, caption, cut, signal
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, W, H);
       if (phase === "hook") {
+        if (hookVideo) {
+          // Loop a short clip / cut a long one, never changing speed; keep it in step with the clock.
+          const want = Math.min(elapsed, cut);
+          const expected = hookSourceTime(want, hookVideo.duration);
+          if (Math.abs(hookVideo.currentTime - expected) > 0.3 && Math.abs(hookVideo.currentTime - expected) < hookVideo.duration - 0.3) hookVideo.currentTime = expected;
+        }
         if (hookVideo) drawCover(ctx, hookVideo, hookVideo.videoWidth, hookVideo.videoHeight, W, H);
         else if (hookImage) drawCover(ctx, hookImage, hookImage.naturalWidth, hookImage.naturalHeight, W, H, 1 + 0.06 * Math.min(1, elapsed / Math.max(cut, 0.1)));
-        drawCaption(ctx, caption, W, H);
+        drawCaption(ctx, caption, W, H, captionStyle);
         if (elapsed >= cut) {
           phase = "meme";
           hookVideo?.pause();

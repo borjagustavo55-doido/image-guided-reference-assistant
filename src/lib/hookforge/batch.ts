@@ -92,3 +92,12 @@ export function formatTime(seconds: number): string {
 export function selectedOnly<T extends { selected: boolean }>(items: T[]): T[] {
   return items.filter((i) => i.selected);
 }
+
+/**
+ * Where the model's hook clip should be at a moment of the hook section, at normal speed:
+ * a shorter clip loops, a longer one is simply cut when the hook section ends.
+ */
+export function hookSourceTime(elapsed: number, hookDuration: number): number {
+  if (!(hookDuration > 0)) return 0;
+  return elapsed % hookDuration;
+}

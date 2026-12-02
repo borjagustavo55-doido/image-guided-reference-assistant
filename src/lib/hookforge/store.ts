@@ -98,13 +98,14 @@ export async function mineVideo(id: string) {
     if (!state.mined.some((x) => x.id === id)) return;
     updateMined(id, { cut });
     let caption = "";
+    let captionStyle: MinedVideo["captionStyle"] = null;
     try {
-      caption = await readCaption(m.url, Math.min(cut / 2, 1.2));
+      ({ text: caption, style: captionStyle } = await readCaption(m.url, Math.min(cut / 2, 1.2)));
     } catch {
       toast.warning(`OCR indisponível para “${m.name}”. Digite a legenda manualmente.`);
     }
     if (!state.mined.some((x) => x.id === id)) return;
-    updateMined(id, { caption, status: "conferir" });
+    updateMined(id, { caption, captionStyle, status: "conferir" });
   } catch (e) {
     updateMined(id, { status: "erro", error: e instanceof Error ? e.message : "Falha na mineração" });
   }
@@ -115,8 +116,8 @@ export async function rerunOcr(id: string) {
   if (!m) return;
   updateMined(id, { status: "minerando" });
   try {
-    const caption = await readCaption(m.url, Math.min((m.cut ?? 2) / 2, 1.2));
-    updateMined(id, { caption, status: "conferir" });
+    const { text: caption, style: captionStyle } = await readCaption(m.url, Math.min((m.cut ?? 2) / 2, 1.2));
+    updateMined(id, { caption, captionStyle, status: "conferir" });
     toast.success("Legenda lida novamente.");
   } catch {
     updateMined(id, { status: "conferir" });
@@ -253,6 +254,7 @@ async function renderJob(genId: string): Promise<boolean> {
       mined,
       audio,
       caption: g.caption,
+      captionStyle: mined.captionStyle ?? null,
       cut: g.cut,
       signal: controller.signal,
       onProgress: (p) => updateGenerated(genId, { progress: p }),
